@@ -31,7 +31,8 @@ pub struct Config {
     #[arg(long, env = "VIDSUB_LLM_TEMPERATURE", default_value_t = 0.3, global = true)]
     pub llm_temperature: f32,
 
-    /// Kirim response_format=json_object ke LLM (matikan jika provider menolak)
+    /// Kirim response_format=json_schema ke LLM supaya output selalu JSON valid
+    /// (otomatis dimatikan bila provider menolak)
     #[arg(long, env = "VIDSUB_LLM_JSON_MODE", default_value_t = true, action = ArgAction::Set, global = true)]
     pub llm_json_mode: bool,
 

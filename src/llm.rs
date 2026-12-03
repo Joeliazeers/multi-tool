@@ -2,6 +2,7 @@ use crate::config::Config;
 use crate::report;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Map, Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 pub struct Llm {
@@ -10,7 +11,8 @@ pub struct Llm {
     key: Option<String>,
     pub model: String,
     temperature: f32,
-    json_mode: bool,
+    /// Kirim response_format=json_schema. Dimatikan otomatis kalau provider menolaknya.
+    json_mode: AtomicBool,
 }
 
 impl Llm {
@@ -25,11 +27,13 @@ impl Llm {
             key: cfg.llm_key.clone().filter(|k| !k.is_empty()),
             model: cfg.llm_model.clone(),
             temperature: cfg.llm_temperature,
-            json_mode: cfg.llm_json_mode,
+            json_mode: AtomicBool::new(cfg.llm_json_mode),
         })
     }
 
-    pub fn chat(&self, system: &str, user: &str, want_json: bool) -> Result<String> {
+    /// `schema`: JSON Schema keluaran. Bila didukung provider, output dibatasi grammar
+    /// sehingga selalu JSON valid dengan key yang diminta.
+    pub fn chat(&self, system: &str, user: &str, schema: Option<&Value>) -> Result<String> {
         let mut body = json!({
             "model": self.model,
             "temperature": self.temperature,
@@ -39,8 +43,13 @@ impl Llm {
                 {"role": "user", "content": user},
             ],
         });
-        if want_json && self.json_mode {
-            body["response_format"] = json!({"type": "json_object"});
+        if let Some(schema) = schema
+            && self.json_mode.load(Ordering::Relaxed)
+        {
+            body["response_format"] = json!({
+                "type": "json_schema",
+                "json_schema": {"name": "lines", "strict": true, "schema": schema},
+            });
         }
 
         let mut last_err = anyhow!("tidak ada percobaan");
@@ -68,6 +77,13 @@ impl Llm {
             let status = resp.status();
             let text = resp.text().unwrap_or_default();
             if status.as_u16() == 429 || status.is_server_error() {
+                last_err = anyhow!("LLM HTTP {status}: {}", truncate(&text, 300));
+                continue;
+            }
+            if status.as_u16() == 400 && body.get("response_format").is_some() && rejects_format(&text) {
+                report::warn("provider menolak json_schema, lanjut tanpa response_format");
+                self.json_mode.store(false, Ordering::Relaxed);
+                body.as_object_mut().unwrap().remove("response_format");
                 last_err = anyhow!("LLM HTTP {status}: {}", truncate(&text, 300));
                 continue;
             }
@@ -105,8 +121,8 @@ impl Llm {
         });
     }
 
-    pub fn chat_json(&self, system: &str, user: &str) -> Result<Value> {
-        let s = self.chat(system, user, true)?;
+    pub fn chat_json(&self, system: &str, user: &str, schema: &Value) -> Result<Value> {
+        let s = self.chat(system, user, Some(schema))?;
         extract_json(&s)
     }
 }
@@ -132,6 +148,45 @@ pub fn list_models(cfg: &Config) -> Result<Vec<String>> {
     models.sort();
     Ok(models)
 }
+
+/// Pesan error 400 menandakan provider tidak mendukung response_format / json_schema?
+fn rejects_format(body: &str) -> bool {
+    let b = body.to_lowercase();
+    b.contains("response_format") || b.contains("json_schema")
+}
+
+/// Skema keluaran: object dengan key "1".."n", nilainya string (Plain) atau {src, out} (Echo).
+fn schema_for(n: usize, mode: Mode) -> Value {
+    let item = match mode {
+        Mode::Plain => json!({"type": "string"}),
+        Mode::Echo => json!({
+            "type": "object",
+            "properties": {"src": {"type": "string"}, "out": {"type": "string"}},
+            "required": ["src", "out"],
+            "additionalProperties": false,
+        }),
+    };
+    let keys: Vec<String> = (1..=n).map(|k| k.to_string()).collect();
+    json!({
+        "type": "object",
+        "properties": keys.iter().map(|k| (k.clone(), item.clone())).collect::<Map<String, Value>>(),
+        "required": keys,
+        "additionalProperties": false,
+    })
+}
+
+/// Output LLM tidak bisa dibaca sebagai JSON. Beda dengan error koneksi/HTTP: server masih
+/// hidup, jadi baris-baris itu bisa dicoba ulang satu per satu.
+#[derive(Debug)]
+struct BadOutput(String);
+
+impl std::fmt::Display for BadOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "output LLM bukan JSON valid: {}", self.0)
+    }
+}
+
+impl std::error::Error for BadOutput {}
 
 fn truncate(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
@@ -167,7 +222,7 @@ pub fn extract_json(s: &str) -> Result<Value> {
     {
         return Ok(v);
     }
-    bail!("output LLM bukan JSON valid: {}", truncate(s, 200))
+    Err(BadOutput(truncate(s, 200)).into())
 }
 
 /// Ambil teks dari value: "teks" atau {"text": "teks"}.
@@ -320,7 +375,7 @@ fn process_batch(llm: &Llm, system: &str, lines: &[String], ctx: &[String], mode
             .enumerate()
             .map(|(k, &i)| ((k + 1).to_string(), Value::String(lines[i].clone())))
             .collect();
-        Ok(unwrap_obj(llm.chat_json(system, &build_user(ctx_for, &obj, mode))?))
+        Ok(unwrap_obj(llm.chat_json(system, &build_user(ctx_for, &obj, mode), &schema_for(idx.len(), mode))?))
     };
 
     let mut last_err = None;
@@ -364,7 +419,12 @@ fn process_batch(llm: &Llm, system: &str, lines: &[String], ctx: &[String], mode
             }
         }
     }
-    if !any_ok && let Some(e) = last_err {
+    // Output rusak saja (server masih hidup): lanjut, baris dicoba per satu / dibiarkan asli.
+    // Error koneksi/HTTP: server bermasalah, berhenti.
+    if !any_ok
+        && let Some(e) = last_err
+        && e.downcast_ref::<BadOutput>().is_none()
+    {
         return Err(e.context("LLM gagal berturut-turut, proses dihentikan"));
     }
 
@@ -430,6 +490,26 @@ mod tests {
         assert_eq!(value_text(&json!({"text": "y", "id": 1})).unwrap(), "y");
         let it = item_of(&json!({"src": "a b", "out": "c"})).unwrap();
         assert_eq!((it.out.as_str(), it.src.as_deref()), ("c", Some("a b")));
+    }
+
+    #[test]
+    fn schema_shape() {
+        let s = schema_for(2, Mode::Plain);
+        assert_eq!(s["required"], json!(["1", "2"]));
+        assert_eq!(s["properties"]["2"]["type"], "string");
+        assert_eq!(s["additionalProperties"], false);
+        let e = schema_for(1, Mode::Echo);
+        assert_eq!(e["properties"]["1"]["required"], json!(["src", "out"]));
+    }
+
+    #[test]
+    fn bad_output_is_distinguishable() {
+        let e = extract_json("{\"1\": \"a\",
+ 算了 ...").unwrap_err();
+        assert!(e.downcast_ref::<BadOutput>().is_some());
+        assert!(anyhow!("request LLM gagal").downcast_ref::<BadOutput>().is_none());
+        assert!(rejects_format("{\"error\":\"'response_format.type' must be 'json_schema' or 'text'\"}"));
+        assert!(!rejects_format("{\"error\":\"model not found\"}"));
     }
 
     #[test]
