@@ -114,11 +114,31 @@ pub fn run(
         .map(|s| Cue { start: s.start, end: s.end, text: s.text.trim().to_string() })
         .collect();
 
+    let out = util::resolve_out(
+        out.as_deref(),
+        input.parent().unwrap_or(Path::new(".")),
+        &format!("{}.{}.srt", util::base_stem(input), lang.code),
+    )?;
+    // Simpan hasil whisper dulu: kalau tahap LLM gagal, transkripsi (bagian paling lama) tidak hilang.
+    let save = |cues: &[Cue]| -> Result<()> {
+        let wrapped: Vec<Cue> = cues.iter().map(|c| Cue { text: srt::wrap(&c.text, 42), ..c.clone() }).collect();
+        std::fs::write(&out, srt::render(&wrapped))?;
+        Ok(())
+    };
+    save(&cues)?;
+
     // 3) LLM merapikan & memastikan SRT dalam bahasa yang dipilih
     if opts.refine {
         report::stage(format!("Merapikan subtitle dengan LLM ({})", llm.model));
         let texts: Vec<String> = cues.iter().map(|c| c.text.clone()).collect();
-        let fixed = llm::map_lines(&llm, &refine_prompt(&lang), &texts, cfg.batch_size, "rapikan", llm::Mode::Plain)?;
+        let fixed = match llm::map_lines(&llm, &refine_prompt(&lang), &texts, cfg.batch_size, "rapikan", llm::Mode::Plain) {
+            Ok(f) => f,
+            Err(e) if report::cancelled() => return Err(e),
+            Err(e) => {
+                report::warn(format!("perapian LLM gagal, SRT whisper apa adanya dipakai: {e:#}"));
+                texts.clone()
+            }
+        };
         let mut rejected = 0;
         for (i, t) in fixed.into_iter().enumerate() {
             // Tolak koreksi yang terlalu jauh dari aslinya, atau yang mengambil kata dari
@@ -136,17 +156,8 @@ pub fn run(
         if rejected > 0 {
             report::log(format!("{rejected} koreksi LLM ditolak karena terlalu berbeda dari audio (teks whisper dipakai)"));
         }
+        save(&cues)?;
     }
-    for c in &mut cues {
-        c.text = srt::wrap(&c.text, 42);
-    }
-
-    let out = util::resolve_out(
-        out.as_deref(),
-        input.parent().unwrap_or(Path::new(".")),
-        &format!("{}.{}.srt", util::base_stem(input), lang.code),
-    )?;
-    std::fs::write(&out, srt::render(&cues))?;
     report::log(format!("SRT tersimpan: {} ({} baris)", out.display(), cues.len()));
     Ok(Output { srt: out, lang, lines: cues.len() })
 }
