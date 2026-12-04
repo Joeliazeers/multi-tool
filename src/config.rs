@@ -68,6 +68,11 @@ pub struct Config {
     #[serde(default)]
     pub whisper_vad: bool,
 
+    /// Buang baris yang isinya hanya interjeksi/desahan (啊啊, 嗯, ah, oh, mmm, haha)
+    #[arg(long, env = "VIDSUB_DROP_INTERJECTIONS", default_value_t = false, action = ArgAction::Set, global = true)]
+    #[serde(default)]
+    pub drop_interjections: bool,
+
     /// Thread CPU untuk whisper (0 = semua core)
     #[arg(long, env = "VIDSUB_WHISPER_THREADS", default_value_t = 0, global = true)]
     pub whisper_threads: usize,
@@ -142,6 +147,7 @@ impl Config {
                 println!("  api key      : {}", mask(&self.asr_api_key));
             }
         }
+        println!("  interjeksi   : {}", if self.drop_interjections { "dibuang" } else { "dipertahankan" });
         println!("Download");
         println!("  folder       : {}", self.output_dir().display());
     }
@@ -198,6 +204,7 @@ fn unsafe_default() -> Config {
         whisper_compute: "int8".into(),
         whisper_threads: 0,
         whisper_vad: false,
+        drop_interjections: false,
         asr_api_url: "https://api.groq.com/openai/v1".into(),
         asr_api_key: None,
         asr_api_model: "whisper-large-v3".into(),
@@ -228,6 +235,7 @@ pub fn save(cfg: &Config) -> anyhow::Result<PathBuf> {
         ("VIDSUB_WHISPER_COMPUTE", cfg.whisper_compute.clone()),
         ("VIDSUB_WHISPER_THREADS", cfg.whisper_threads.to_string()),
         ("VIDSUB_WHISPER_VAD", cfg.whisper_vad.to_string()),
+        ("VIDSUB_DROP_INTERJECTIONS", cfg.drop_interjections.to_string()),
         ("VIDSUB_ASR_API_URL", cfg.asr_api_url.clone()),
         ("VIDSUB_ASR_API_KEY", opt(&cfg.asr_api_key)),
         ("VIDSUB_ASR_API_MODEL", cfg.asr_api_model.clone()),

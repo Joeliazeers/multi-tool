@@ -113,6 +113,14 @@ pub fn run(
         .iter()
         .map(|s| Cue { start: s.start, end: s.end, text: s.text.trim().to_string() })
         .collect();
+    if cfg.drop_interjections {
+        let before = cues.len();
+        cues.retain(|c| !util::is_interjection(&c.text));
+        report::log(format!("{} baris interjeksi/desahan dibuang", before - cues.len()));
+        if cues.is_empty() {
+            bail!("Tidak ada ucapan selain interjeksi.");
+        }
+    }
 
     let out = util::resolve_out(
         out.as_deref(),
