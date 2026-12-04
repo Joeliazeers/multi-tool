@@ -11,6 +11,7 @@ pub struct Llm {
     key: Option<String>,
     pub model: String,
     temperature: f32,
+    reasoning: Option<String>,
     /// Kirim response_format=json_schema. Dimatikan otomatis kalau provider menolaknya.
     json_mode: AtomicBool,
 }
@@ -27,6 +28,7 @@ impl Llm {
             key: cfg.llm_key.clone().filter(|k| !k.is_empty()),
             model: cfg.llm_model.clone(),
             temperature: cfg.llm_temperature,
+            reasoning: cfg.llm_reasoning.clone().filter(|r| !r.trim().is_empty()),
             json_mode: AtomicBool::new(cfg.llm_json_mode),
         })
     }
@@ -44,6 +46,9 @@ impl Llm {
                 {"role": "user", "content": user},
             ],
         });
+        if let Some(r) = &self.reasoning {
+            body["reasoning_effort"] = json!(r);
+        }
         if let Some(schema) = schema
             && self.json_mode.load(Ordering::Relaxed)
         {

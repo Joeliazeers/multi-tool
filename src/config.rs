@@ -31,6 +31,12 @@ pub struct Config {
     #[arg(long, env = "VIDSUB_LLM_TEMPERATURE", default_value_t = 0.3, global = true)]
     pub llm_temperature: f32,
 
+    /// reasoning_effort untuk model "thinking" (mis. none, low). Kosong = tidak dikirim.
+    /// "none" mematikan mode berpikir Qwen3.5 dkk. di LM Studio: jauh lebih cepat untuk subtitle.
+    #[arg(long, env = "VIDSUB_LLM_REASONING", global = true)]
+    #[serde(default)]
+    pub llm_reasoning: Option<String>,
+
     /// Kirim response_format=json_schema ke LLM supaya output selalu JSON valid
     /// (otomatis dimatikan bila provider menolak)
     #[arg(long, env = "VIDSUB_LLM_JSON_MODE", default_value_t = true, action = ArgAction::Set, global = true)]
@@ -113,6 +119,7 @@ impl Config {
         println!("  model        : {}", self.llm_model);
         println!("  api key      : {}", mask(&self.llm_key));
         println!("  temperature  : {}", self.llm_temperature);
+        println!("  reasoning    : {}", self.llm_reasoning.as_deref().unwrap_or("(default model)"));
         println!("  json mode    : {}", self.llm_json_mode);
         println!("  batch        : {} baris", self.batch_size);
         println!("ASR / transcribe");
@@ -181,6 +188,7 @@ fn unsafe_default() -> Config {
         llm_key: None,
         llm_model: "qwen2.5:7b-instruct".into(),
         llm_temperature: 0.3,
+        llm_reasoning: None,
         llm_json_mode: true,
         batch_size: 25,
         asr: AsrBackend::Local,
@@ -210,6 +218,7 @@ pub fn save(cfg: &Config) -> anyhow::Result<PathBuf> {
         ("VIDSUB_LLM_KEY", opt(&cfg.llm_key)),
         ("VIDSUB_LLM_MODEL", cfg.llm_model.clone()),
         ("VIDSUB_LLM_TEMPERATURE", cfg.llm_temperature.to_string()),
+        ("VIDSUB_LLM_REASONING", opt(&cfg.llm_reasoning)),
         ("VIDSUB_LLM_JSON_MODE", cfg.llm_json_mode.to_string()),
         ("VIDSUB_BATCH", cfg.batch_size.to_string()),
         ("VIDSUB_ASR", format!("{:?}", cfg.asr).to_lowercase()),
