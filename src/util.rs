@@ -41,6 +41,27 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     c
 }
 
+/// Baris yang isinya hanya interjeksi/desahan: 啊啊啊, 嗯…, あぁん, "ahh", "Oh!", "mmm", "haha".
+pub fn is_interjection(text: &str) -> bool {
+    const CJK: &str = "啊阿嗯哦噢喔呃哈唔呜哼嘿哎诶欸呀咿嗷あぁんっーうぅおぉアァンッ";
+    let latin = |w: &str| {
+        let mut s: Vec<char> = w.chars().collect();
+        s.dedup(); // "ahhh" -> "ah", "mmm" -> "m"
+        let s: String = s.into_iter().collect();
+        matches!(s.as_str(), "a" | "ah" | "aha" | "o" | "oh" | "u" | "uh" | "um" | "m" | "hm" | "mh" | "e" | "eh" | "ugh")
+            || (s.len() >= 2 && s.len().is_multiple_of(2) && s.as_bytes().chunks(2).all(|c| c == b"ha" || c == b"he"))
+    };
+    let mut any = false;
+    for w in text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
+        any = true;
+        let w = w.to_lowercase();
+        if !(w.chars().all(|c| CJK.contains(c)) || latin(&w)) {
+            return false;
+        }
+    }
+    any
+}
+
 pub fn require_bin(name: &str) -> Result<PathBuf> {
     which::which(name).with_context(|| format!("`{name}` tidak ditemukan di PATH. Install dulu."))
 }
@@ -250,6 +271,16 @@ pub fn borrows_from_neighbors(orig: &str, new: &str, neighbors: &[&str]) -> bool
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn interjections() {
+        for t in ["啊啊啊啊啊啊", "嗯…", "啊 阿", "あぁん", "Ahhh!", "Oh, oh", "mmm", "hahaha", "啊~ 嗯"] {
+            assert!(super::is_interjection(t), "{t}");
+        }
+        for t in ["好", "啊被", "阿妈哥", "好爽", "我的嘴巴", "oh no", "aha moment", "", "...", "ha ha yes"] {
+            assert!(!super::is_interjection(t), "{t}");
+        }
+    }
+
     use super::*;
 
     #[test]
