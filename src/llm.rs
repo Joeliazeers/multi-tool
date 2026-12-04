@@ -37,7 +37,8 @@ impl Llm {
         let mut body = json!({
             "model": self.model,
             "temperature": self.temperature,
-            "stream": false,
+            // Streaming: pembatalan dicek tiap potongan, dan memutus koneksi menghentikan server.
+            "stream": true,
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
@@ -54,10 +55,10 @@ impl Llm {
 
         let mut last_err = anyhow!("tidak ada percobaan");
         for attempt in 0..4 {
-            report::check()?;
             if attempt > 0 {
                 std::thread::sleep(Duration::from_secs(2u64.pow(attempt)));
             }
+            report::check()?;
             let mut req = self.client.post(&self.url).json(&body);
             if let Some(k) = &self.key {
                 req = req.bearer_auth(k);
@@ -75,6 +76,16 @@ impl Llm {
                 }
             };
             let status = resp.status();
+            if status.is_success() {
+                match read_stream(std::io::BufReader::new(resp), report::check) {
+                    Ok(content) => return Ok(strip_think(&content)),
+                    Err(e) if report::cancelled() => return Err(e),
+                    Err(e) => {
+                        last_err = e;
+                        continue;
+                    }
+                }
+            }
             let text = resp.text().unwrap_or_default();
             if status.as_u16() == 429 || status.is_server_error() {
                 last_err = anyhow!("LLM HTTP {status}: {}", truncate(&text, 300));
@@ -87,15 +98,7 @@ impl Llm {
                 last_err = anyhow!("LLM HTTP {status}: {}", truncate(&text, 300));
                 continue;
             }
-            if !status.is_success() {
-                bail!("LLM HTTP {status}: {}", truncate(&text, 500));
-            }
-            let v: Value = serde_json::from_str(&text)
-                .with_context(|| format!("respon LLM bukan JSON: {}", truncate(&text, 300)))?;
-            let content = v["choices"][0]["message"]["content"]
-                .as_str()
-                .ok_or_else(|| anyhow!("respon LLM tanpa content: {}", truncate(&text, 300)))?;
-            return Ok(strip_think(content));
+            bail!("LLM HTTP {status}: {}", truncate(&text, 500));
         }
         Err(last_err)
     }
@@ -147,6 +150,46 @@ pub fn list_models(cfg: &Config) -> Result<Vec<String>> {
         .collect();
     models.sort();
     Ok(models)
+}
+
+/// Baca respon chat/completions. SSE (`data: {...}`) digabung dari `delta.content`;
+/// provider yang mengabaikan `stream` (JSON biasa) tetap didukung. `check` dipanggil tiap
+/// baris: kalau error (dibatalkan), pembacaan berhenti dan koneksi ditutup.
+fn read_stream(r: impl std::io::BufRead, check: impl Fn() -> Result<()>) -> Result<String> {
+    let (mut out, mut raw, mut sse) = (String::new(), String::new(), false);
+    for line in r.lines() {
+        check()?;
+        let line = line.context("stream LLM terputus")?;
+        let Some(data) = line.strip_prefix("data:") else {
+            if !sse {
+                raw.push_str(&line);
+                raw.push('\n');
+            }
+            continue;
+        };
+        sse = true;
+        let data = data.trim();
+        if data == "[DONE]" {
+            break;
+        }
+        let v: Value = serde_json::from_str(data)
+            .with_context(|| format!("potongan stream LLM tidak valid: {}", truncate(data, 300)))?;
+        if let Some(e) = v.get("error") {
+            bail!("LLM error: {}", truncate(&e.to_string(), 300));
+        }
+        if let Some(t) = v["choices"][0]["delta"]["content"].as_str() {
+            out.push_str(t);
+        }
+    }
+    if sse {
+        return Ok(out);
+    }
+    let v: Value =
+        serde_json::from_str(&raw).with_context(|| format!("respon LLM bukan JSON: {}", truncate(&raw, 300)))?;
+    v["choices"][0]["message"]["content"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!("respon LLM tanpa content: {}", truncate(&raw, 300)))
 }
 
 /// Pesan error 400 menandakan provider tidak mendukung response_format / json_schema?
@@ -490,6 +533,24 @@ mod tests {
         assert_eq!(value_text(&json!({"text": "y", "id": 1})).unwrap(), "y");
         let it = item_of(&json!({"src": "a b", "out": "c"})).unwrap();
         assert_eq!((it.out.as_str(), it.src.as_deref()), ("c", Some("a b")));
+    }
+
+    #[test]
+    fn stream_reading() {
+        let ok = || Ok(());
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hmm\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"1\\\": \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"\\\"a\\\"}\"}}]}\n\n",
+            "data: [DONE]\n",
+        );
+        assert_eq!(read_stream(sse.as_bytes(), ok).unwrap(), r#"{"1": "a"}"#);
+        // provider yang mengabaikan stream=true
+        let plain = r#"{"choices":[{"message":{"content":"hai"}}]}"#;
+        assert_eq!(read_stream(plain.as_bytes(), ok).unwrap(), "hai");
+        // dibatalkan: berhenti di baris pertama
+        let err = read_stream(sse.as_bytes(), || bail!("dibatalkan")).unwrap_err();
+        assert_eq!(err.to_string(), "dibatalkan");
     }
 
     #[test]
