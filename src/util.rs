@@ -62,6 +62,19 @@ pub fn is_interjection(text: &str) -> bool {
     any
 }
 
+/// Baris karangan whisper yang muncul di bagian hening/musik: kredit subtitle atau ajakan
+/// subscribe yang ikut dipelajari dari data latih, bukan ucapan di video.
+pub fn is_hallucination(text: &str) -> bool {
+    const PHRASES: &[&str] = &[
+        "中文字幕", "字幕由", "字幕提供", "字幕组", "字幕志愿者", "李宗盛", "明镜与点点", "明鏡與點點",
+        "请不吝点赞", "請不吝點贊", "订阅转发", "訂閱轉發", "打赏支持", "感谢观看", "謝謝觀看", "感謝觀看",
+        "ご視聴ありがとう", "チャンネル登録", "amara.org", "thanks for watching", "thank you for watching",
+        "please subscribe", "like and subscribe",
+    ];
+    let t = text.to_lowercase();
+    PHRASES.iter().any(|p| t.contains(p))
+}
+
 pub fn require_bin(name: &str) -> Result<PathBuf> {
     which::which(name).with_context(|| format!("`{name}` tidak ditemukan di PATH. Install dulu."))
 }
@@ -278,6 +291,16 @@ mod tests {
         }
         for t in ["好", "啊被", "阿妈哥", "好爽", "我的嘴巴", "oh no", "aha moment", "", "...", "ha ha yes"] {
             assert!(!super::is_interjection(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn hallucinations() {
+        for t in ["中文字幕 李宗盛", "字幕由Amara.org社区提供", "请不吝点赞 订阅 转发 打赏支持明镜与点点栏目", "Thanks for watching!"] {
+            assert!(super::is_hallucination(t), "{t}");
+        }
+        for t in ["你看到字了吗", "好爸爸你说是哪一个", "thanks, I watched it", ""] {
+            assert!(!super::is_hallucination(t), "{t}");
         }
     }
 
