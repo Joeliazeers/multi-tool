@@ -317,14 +317,42 @@ pub enum Mode {
     Plain,
 }
 
-fn build_user(context: &[String], obj: &Map<String, Value>, mode: Mode) -> String {
+/// Istilah glosarium yang muncul di baris yang diproses. Hanya ini yang dikirim: daftar lengkap
+/// membuat model kecil memakai istilah itu juga di baris yang tidak mengandungnya.
+fn glossary_hits<'a>(glossary: &'a [(String, String)], obj: &Map<String, Value>) -> Vec<&'a (String, String)> {
+    glossary
+        .iter()
+        .filter(|(term, _)| obj.values().any(|v| v.as_str().is_some_and(|s| s.contains(term.as_str()))))
+        .collect()
+}
+
+fn build_user(
+    before: &[String],
+    after: &[String],
+    obj: &Map<String, Value>,
+    glossary: &[(String, String)],
+    mode: Mode,
+) -> String {
     let mut u = String::new();
-    if !context.is_empty() {
-        u.push_str("Previous lines for context only (do NOT include them in the output):\n");
-        for c in context {
-            u.push_str("- ");
-            u.push_str(&c.replace('\n', " "));
+    let mut ctx = |title: &str, lines: &[String]| {
+        if !lines.is_empty() {
+            u.push_str(title);
+            for c in lines {
+                u.push_str("- ");
+                u.push_str(&c.replace('\n', " "));
+                u.push('\n');
+            }
             u.push('\n');
+        }
+    };
+    ctx("Previous lines for context only (do NOT include them in the output):\n", before);
+    // Baris sesudahnya membantu memahami potongan kalimat pendek (mis. satu kata).
+    ctx("Following lines for context only (do NOT include them in the output):\n", after);
+    let hits = glossary_hits(glossary, obj);
+    if !hits.is_empty() {
+        u.push_str("Glossary for terms that appear in these lines (use it only where the term is present):\n");
+        for (a, b) in hits {
+            u.push_str(&format!("- {a} => {b}\n"));
         }
         u.push('\n');
     }
@@ -384,6 +412,7 @@ fn echo_ok(original: &str, echo: Option<&str>) -> bool {
 pub fn map_lines(
     llm: &Llm,
     system: &str,
+    glossary: &[(String, String)],
     texts: &[String],
     batch: usize,
     label: &str,
@@ -400,7 +429,8 @@ pub fn map_lines(
             format!("{label}: batch {}/{} (baris {}-{} dari {})", bi + 1, total_batches, start + 1, end, texts.len()),
         );
         let ctx = &texts[start.saturating_sub(3)..start];
-        out.extend(process_batch(llm, system, &texts[start..end], ctx, mode)?);
+        let after = &texts[end..(end + 3).min(texts.len())];
+        out.extend(process_batch(llm, system, glossary, &texts[start..end], ctx, after, mode)?);
     }
     report::progress(Some(1.0), format!("{label}: {} baris selesai", texts.len()));
     Ok(out)
@@ -410,20 +440,29 @@ fn char_len(s: &str) -> f64 {
     s.chars().filter(|c| !c.is_whitespace()).count().max(1) as f64
 }
 
-fn process_batch(llm: &Llm, system: &str, lines: &[String], ctx: &[String], mode: Mode) -> Result<Vec<String>> {
+fn process_batch(
+    llm: &Llm,
+    system: &str,
+    glossary: &[(String, String)],
+    lines: &[String],
+    ctx: &[String],
+    after: &[String],
+    mode: Mode,
+) -> Result<Vec<String>> {
     let mut result: Vec<Option<String>> = lines
         .iter()
         .map(|l| l.trim().is_empty().then(String::new))
         .collect();
 
     // idx: indeks baris di batch ini; ctx_for: konteks yang dikirim
-    let request = |idx: &[usize], ctx_for: &[String]| -> Result<Map<String, Value>> {
+    let request = |idx: &[usize], ctx_for: &[String], after_for: &[String]| -> Result<Map<String, Value>> {
         let obj: Map<String, Value> = idx
             .iter()
             .enumerate()
             .map(|(k, &i)| ((k + 1).to_string(), Value::String(lines[i].clone())))
             .collect();
-        Ok(unwrap_obj(llm.chat_json(system, &build_user(ctx_for, &obj, mode), &schema_for(idx.len(), mode))?))
+        let user = build_user(ctx_for, after_for, &obj, glossary, mode);
+        Ok(unwrap_obj(llm.chat_json(system, &user, &schema_for(idx.len(), mode))?))
     };
 
     let mut last_err = None;
@@ -434,7 +473,7 @@ fn process_batch(llm: &Llm, system: &str, lines: &[String], ctx: &[String], mode
         if pending.is_empty() {
             break;
         }
-        match request(&pending, ctx) {
+        match request(&pending, ctx, after) {
             Ok(map) => {
                 any_ok = true;
                 let mut shifted = 0;
@@ -507,7 +546,8 @@ fn process_batch(llm: &Llm, system: &str, lines: &[String], ctx: &[String], mode
         let before: Vec<String> = if i >= 3 { lines[i - 3..i].to_vec() } else {
             ctx.iter().rev().take(3 - i).rev().cloned().chain(lines[..i].iter().cloned()).collect()
         };
-        match request(&[i], &before) {
+        let next: Vec<String> = lines[i + 1..].iter().chain(after).take(3).cloned().collect();
+        match request(&[i], &before, &next) {
             Ok(map) => {
                 if let Some(item) = map.get("1").and_then(item_of).filter(|it| !it.out.trim().is_empty()) {
                     result[i] = Some(item.out.trim().to_string());
@@ -576,6 +616,16 @@ mod tests {
         assert!(anyhow!("request LLM gagal").downcast_ref::<BadOutput>().is_none());
         assert!(rejects_format("{\"error\":\"'response_format.type' must be 'json_schema' or 'text'\"}"));
         assert!(!rejects_format("{\"error\":\"model not found\"}"));
+    }
+
+    #[test]
+    fn glossary_only_for_present_terms() {
+        let g = vec![("舔".to_string(), "jilat".to_string()), ("哥哥".to_string(), "Mas".to_string())];
+        let obj: Map<String, Value> = [("1".to_string(), json!("快舔"))].into_iter().collect();
+        let u = build_user(&[], &[], &obj, &g, Mode::Echo);
+        assert!(u.contains("- 舔 => jilat"), "{u}");
+        assert!(!u.contains("Mas"), "{u}");
+        assert!(!build_user(&[], &[], &obj, &[], Mode::Echo).contains("Glossary"));
     }
 
     #[test]

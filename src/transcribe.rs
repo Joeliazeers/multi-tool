@@ -104,7 +104,8 @@ pub fn run(
     // 2) Transkripsi penuh dengan bahasa yang dipilih
     report::stage(format!("Transkripsi {} ({:.0} menit audio)", lang.name, (dur / 60.0).max(1.0)));
     report::progress(Some(0.0), "memuat model whisper...");
-    let res = asr::transcribe(cfg, &wav, Some(&lang.code), opts.prompt.as_deref(), false)?;
+    let prompt = opts.prompt.as_deref().filter(|p| !p.trim().is_empty()).or(cfg.whisper_prompt.as_deref());
+    let res = asr::transcribe(cfg, &wav, Some(&lang.code), prompt, false)?;
     if res.segments.is_empty() {
         bail!("Tidak ada ucapan yang terdeteksi.");
     }
@@ -113,6 +114,11 @@ pub fn run(
         .iter()
         .map(|s| Cue { start: s.start, end: s.end, text: s.text.trim().to_string() })
         .collect();
+    let before = cues.len();
+    cues.retain(|c| !util::is_hallucination(&c.text));
+    if cues.len() < before {
+        report::log(format!("{} baris karangan whisper (kredit subtitle dsb.) dibuang", before - cues.len()));
+    }
     if cfg.drop_interjections {
         let before = cues.len();
         cues.retain(|c| !util::is_interjection(&c.text));
@@ -139,7 +145,7 @@ pub fn run(
     if opts.refine {
         report::stage(format!("Merapikan subtitle dengan LLM ({})", llm.model));
         let texts: Vec<String> = cues.iter().map(|c| c.text.clone()).collect();
-        let fixed = match llm::map_lines(&llm, &refine_prompt(&lang), &texts, cfg.batch_size, "rapikan", llm::Mode::Plain) {
+        let fixed = match llm::map_lines(&llm, &refine_prompt(&lang), &[], &texts, cfg.batch_size, "rapikan", llm::Mode::Plain) {
             Ok(f) => f,
             Err(e) if report::cancelled() => return Err(e),
             Err(e) => {

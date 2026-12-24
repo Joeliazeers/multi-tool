@@ -73,6 +73,17 @@ pub struct Config {
     #[serde(default)]
     pub drop_interjections: bool,
 
+    /// Prompt awal whisper bila tidak diisi per transkripsi: contoh kalimat/istilah yang sering
+    /// muncul, supaya whisper tidak menebak kata lain yang bunyinya mirip
+    #[arg(long, env = "VIDSUB_WHISPER_PROMPT", global = true)]
+    #[serde(default)]
+    pub whisper_prompt: Option<String>,
+
+    /// File glosarium untuk translate: satu istilah per baris, format `sumber = terjemahan`
+    #[arg(long, env = "VIDSUB_GLOSSARY", global = true)]
+    #[serde(default)]
+    pub glossary: Option<PathBuf>,
+
     /// Thread CPU untuk whisper (0 = semua core)
     #[arg(long, env = "VIDSUB_WHISPER_THREADS", default_value_t = 0, global = true)]
     pub whisper_threads: usize,
@@ -148,6 +159,12 @@ impl Config {
             }
         }
         println!("  interjeksi   : {}", if self.drop_interjections { "dibuang" } else { "dipertahankan" });
+        println!("  prompt       : {}", self.whisper_prompt.as_deref().unwrap_or("(kosong)"));
+        println!("Translate");
+        println!(
+            "  glosarium    : {}",
+            self.glossary.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "(tidak ada)".into())
+        );
         println!("Download");
         println!("  folder       : {}", self.output_dir().display());
     }
@@ -205,6 +222,8 @@ fn unsafe_default() -> Config {
         whisper_threads: 0,
         whisper_vad: false,
         drop_interjections: false,
+        whisper_prompt: None,
+        glossary: None,
         asr_api_url: "https://api.groq.com/openai/v1".into(),
         asr_api_key: None,
         asr_api_model: "whisper-large-v3".into(),
@@ -236,6 +255,8 @@ pub fn save(cfg: &Config) -> anyhow::Result<PathBuf> {
         ("VIDSUB_WHISPER_THREADS", cfg.whisper_threads.to_string()),
         ("VIDSUB_WHISPER_VAD", cfg.whisper_vad.to_string()),
         ("VIDSUB_DROP_INTERJECTIONS", cfg.drop_interjections.to_string()),
+        ("VIDSUB_WHISPER_PROMPT", opt(&cfg.whisper_prompt)),
+        ("VIDSUB_GLOSSARY", path_opt(&cfg.glossary)),
         ("VIDSUB_ASR_API_URL", cfg.asr_api_url.clone()),
         ("VIDSUB_ASR_API_KEY", opt(&cfg.asr_api_key)),
         ("VIDSUB_ASR_API_MODEL", cfg.asr_api_model.clone()),
